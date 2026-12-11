@@ -31,6 +31,7 @@
 #include <linux/err.h>
 #include <linux/init.h>
 #include <linux/io.h>
+#include <linux/iopoll.h>
 #include <linux/jiffies.h>
 #include <linux/hwmon.h>
 #include <linux/minmax.h>
@@ -48,21 +49,6 @@
 #define NCT6687_FAN_CURVE_POINT_SIZE 2 // Each curve point occupies 2 registers
 #define NCT6687_FIRST_SYSTEM_FAN_INDEX 2
 #define NCT6687_FAN_WATCHDOG_MAX_SECONDS 300
-
-/*
- * Fan curve point structure.
- * Each point in the fan curve consists of 2 consecutive registers.
- * The exact meaning of each register is unclear - possibly:
- * - register0: Temperature threshold or PWM value
- * - register1: PWM value or unused
- *
- * Based on reverse engineering from LibreHardwareMonitor.
- * https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/blob/master/LibreHardwareMonitorLib/Hardware/Motherboard/Lpc/Nct677X.cs
- */
-struct nct6687_fan_curve_point {
-	u8 register0; // First register of curve point
-	u8 register1; // Second register of curve point (may be unused)
-} __packed;
 
 enum kinds {
 	nct6683,
@@ -129,9 +115,7 @@ static const char *const nct6687_chip_names[] = {
  * Super-I/O constants and functions
  */
 
-#define NCT6687_LD_ACPI 0x0a
 #define NCT6687_LD_HWM 0x0b
-#define NCT6687_LD_VID 0x0d
 
 #define SIO_REG_LDSEL 0x07		 /* Logical device select */
 #define SIO_REG_DEVID 0x20		 /* Device ID (2 bytes) */
@@ -139,7 +123,6 @@ static const char *const nct6687_chip_names[] = {
 #define SIO_REG_ENABLE 0x30		 /* Logical device enable */
 #define SIO_REG_ADDR 0x60		 /* Logical device address (2 bytes) */
 
-#define SIO_NCT6681_ID 0xb270 /* for later */
 #define SIO_NCT6683_ID 0xc730
 #define SIO_NCT6686_ID 0xd440
 #define SIO_NCT6687_ID 0xd590
@@ -209,22 +192,11 @@ static inline void superio_exit(int ioreg)
 #define NCT6687_NUM_REG_FAN_MAX 9
 #define NCT6687_NUM_REG_PWM 8
 
-/*
- * Default mask covers the eight PWM-capable channels. Boards that expose the
- * tachometer-only ninth channel get that bit added once detected.
- */
 #define NCT6687_FAN_MASK_ALL GENMASK(NCT6687_NUM_REG_FAN_MAX - 1, 0)
-#define NCT6687_FAN_MASK_DEFAULT GENMASK(NCT6687_NUM_REG_FAN - 1, 0)
-/* PWM channels never exceed NCT6687_NUM_REG_FAN */
 #define NCT6687_TEMP_MASK_ALL GENMASK(NCT6687_NUM_REG_TEMP - 1, 0)
 
-/*
- * Sentinel: distinguishes "user did not pass fan_mask" from any real mask.
- * The effective default is computed once the board is known.
- */
-#define NCT6687_FAN_MASK_UNSET UINT_MAX
-
-static unsigned int fan_mask = NCT6687_FAN_MASK_UNSET;   // Bit N enables fanN+1/pwmN+1
+/* Every use of fan_mask is also limited to the fan channels that nct6687_resolve_layout() found. */
+static unsigned int fan_mask = NCT6687_FAN_MASK_ALL;   // Bit N enables fanN+1/pwmN+1
 static unsigned int temp_mask = NCT6687_TEMP_MASK_ALL; // Bit N enables tempN+1
 
 module_param(fan_mask, uint, 0444);
@@ -238,50 +210,29 @@ MODULE_PARM_DESC(temp_mask, "Bitmask of enabled temperature channels, bit 0 = te
 
 #define NCT6687_REG_TEMP(x) (0x100 + (x) * 2)
 #define NCT6687_REG_VOLTAGE(x) (0x120 + (x) * 2)
-#define NCT6687_REG_FAN_RPM(x) (nct6687_fan_config_active[x].reg_rpm)
-#define NCT6687_REG_PWM(x) (nct6687_fan_config_active[x].reg_pwm)
-#define NCT6687_REG_PWM_WRITE(x) (nct6687_fan_config_active[x].reg_pwm_write)
+#define NCT6687_REG_FAN_RPM(x) (nct6687_layout.fans[x].reg_rpm)
+#define NCT6687_REG_PWM(x) (nct6687_layout.fans[x].reg_pwm)
+#define NCT6687_REG_PWM_WRITE(x) (nct6687_layout.fans[x].reg_pwm_write)
 
 #define NCT6687_HWM_CFG 0x180
 
-#define NCT6687_REG_MON_CFG(x) (0x1a0 + (x))
-#define NCT6687_REG_FANIN_CFG(x) (0xA00 + (x))
-#define NCT6687_REG_FANOUT_CFG(x) (0x1d0 + (x))
-
-#define NCT6687_REG_TEMP_HYST(x) (0x330 + (x))	  /* 8 bit */
-#define NCT6687_REG_TEMP_MAX(x) (0x350 + (x))	  /* 8 bit */
-#define NCT6687_REG_MON_HIGH(x) (0x370 + (x) * 2) /* 8 bit */
-#define NCT6687_REG_MON_LOW(x) (0x371 + (x) * 2)  /* 8 bit */
-
-#define NCT6687_REG_FAN_MIN(x) (0x3b8 + (x) * 2) /* 16 bit */
-
-#define NCT6687_REG_FAN_CTRL_MODE(x) 0xA00
-#define NCT6687_REG_FAN_PWM_COMMAND(x) 0xA01
+/* Shared by all channels: bit N of the mode register puts channel N under manual control. */
+#define NCT6687_REG_FAN_CTRL_MODE 0xA00
+#define NCT6687_REG_FAN_PWM_COMMAND 0xA01
 #define NCT6687_FAN_CFG_REQ 0x80
 #define NCT6687_FAN_CFG_DONE 0x40
 
 #define NCT6687_REG_FAN_ENGINE_STS 0xCF8 /* 8 bit */
-#define NCT6687_FAN_PECI_CFG_ADJUSTED (1 << 1)
-#define NCT6687_FAN_UNFINISHED_FLAG (1 << 2)
 #define NCT6687_FAN_CFG_PHASE (1 << 3)
 #define NCT6687_FAN_CFG_INVALID (1 << 4)
 #define NCT6687_FAN_CFG_CHECK_DONE (1 << 5)
 #define NCT6687_FAN_CFG_LOCK (1 << 6)
-#define NCT6687_FAN_DRIVE_BY_MOD_SEL (0 << 7)
-#define NCT6687_FAN_DRIVE_BY_DEFAULT_VAL (1 << 7)
 
 #define NCT6687_REG_BUILD_YEAR 0x604
 #define NCT6687_REG_BUILD_MONTH 0x605
 #define NCT6687_REG_BUILD_DAY 0x606
-#define NCT6687_REG_SERIAL 0x607
 #define NCT6687_REG_VERSION_HI 0x608
 #define NCT6687_REG_VERSION_LO 0x609
-
-#define NCT6687_REG_CR_CASEOPEN 0xe8
-#define NCT6687_CR_CASEOPEN_MASK (1 << 7)
-
-#define NCT6687_REG_CR_BEEP 0xe0
-#define NCT6687_CR_BEEP_MASK (1 << 6)
 
 #define EC_SPACE_PAGE_REGISTER_OFFSET 0x00
 #define EC_SPACE_INDEX_REGISTER_OFFSET 0x01
@@ -289,13 +240,6 @@ MODULE_PARM_DESC(temp_mask, "Bitmask of enabled temperature channels, bit 0 = te
 #define EC_SPACE_PAGE_SELECT 0xFF
 
 struct voltage_reg {
-	u16 reg;
-	u16 multiplier;
-	const char *label;
-};
-
-struct voltage_reg_override {
-	unsigned int channel;
 	u16 reg;
 	u16 multiplier;
 	const char *label;
@@ -319,39 +263,60 @@ static const struct voltage_reg nct6687_voltage_definition[] = {
 	[13] = { .reg = 13, .multiplier = 1, .label = "VBat" },
 };
 
+/*
+ * A board's voltage overrides are indexed by channel and sized to the channel
+ * count, so an override past the last channel does not compile. A channel
+ * without a label keeps nct6687_voltage_definition's input.
+ */
+
 /* MSI Z890 MS-7E32 voltage mapping adapted from LibreHardwareMonitor. */
-static const struct voltage_reg_override nct6687_voltage_ms7e32_overrides[] = {
-	{ .channel = 2, .reg = 8, .multiplier = 1, .label = "+3.3V" },
-	{ .channel = 3, .reg = 2, .multiplier = 1, .label = "CPU Vcore" },
-	{ .channel = 4, .reg = 3, .multiplier = 1, .label = "VIN5" },
-	{ .channel = 5, .reg = 4, .multiplier = 2, .label = "VDIMM" },
-	{ .channel = 6, .reg = 5, .multiplier = 1, .label = "Chipset" },
-	{ .channel = 8, .reg = 7, .multiplier = 1, .label = "VIN7" },
-	{ .channel = 9, .reg = 13, .multiplier = 1, .label = "VTT" },
-	{ .channel = 10, .reg = 15, .multiplier = 1, .label = "+1.8V" },
-	{ .channel = 11, .reg = 11, .multiplier = 1, .label = "+3V Standby" },
-	{ .channel = 13, .reg = 14, .multiplier = 1, .label = "CMOS Battery" },
+static const struct voltage_reg nct6687_voltage_ms7e32_overrides[NCT6687_NUM_REG_VOLTAGE] = {
+	[2] = { .reg = 8, .multiplier = 1, .label = "+3.3V" },
+	[3] = { .reg = 2, .multiplier = 1, .label = "CPU Vcore" },
+	[4] = { .reg = 3, .multiplier = 1, .label = "VIN5" },
+	[5] = { .reg = 4, .multiplier = 2, .label = "VDIMM" },
+	[6] = { .reg = 5, .multiplier = 1, .label = "Chipset" },
+	[8] = { .reg = 7, .multiplier = 1, .label = "VIN7" },
+	[9] = { .reg = 13, .multiplier = 1, .label = "VTT" },
+	[10] = { .reg = 15, .multiplier = 1, .label = "+1.8V" },
+	[11] = { .reg = 11, .multiplier = 1, .label = "+3V Standby" },
+	[13] = { .reg = 14, .multiplier = 1, .label = "CMOS Battery" },
 };
 
 /* MSI MAG B850 TOMAHAWK MAX WIFI (MS-7E62) voltage mapping. */
-static const struct voltage_reg_override nct6687_voltage_b850_tomahawk_max_overrides[] = {
-	{ .channel = 2, .reg = 8, .multiplier = 1, .label = "+3.3V" },
-	{ .channel = 5, .reg = 9, .multiplier = 1, .label = "+3V Standby" },
-	{ .channel = 6, .reg = 10, .multiplier = 1, .label = "AVSB" },
-	{ .channel = 7, .reg = 3, .multiplier = 2, .label = "CPU VDDIO" },
-	{ .channel = 8, .reg = 5, .multiplier = 1, .label = "VIN5" },
-	{ .channel = 9, .reg = 6, .multiplier = 1, .label = "VIN6" },
-	{ .channel = 10, .reg = 7, .multiplier = 1, .label = "VIN7" },
-	{ .channel = 11, .reg = 13, .multiplier = 1, .label = "VTT" },
-	{ .channel = 12, .reg = 15, .multiplier = 1, .label = "VREF" },
-	{ .channel = 13, .reg = 14, .multiplier = 1, .label = "VBAT" },
+static const struct voltage_reg
+nct6687_voltage_b850_tomahawk_max_overrides[NCT6687_NUM_REG_VOLTAGE] = {
+	[2] = { .reg = 8, .multiplier = 1, .label = "+3.3V" },
+	[5] = { .reg = 9, .multiplier = 1, .label = "+3V Standby" },
+	[6] = { .reg = 10, .multiplier = 1, .label = "AVSB" },
+	[7] = { .reg = 3, .multiplier = 2, .label = "CPU VDDIO" },
+	[8] = { .reg = 5, .multiplier = 1, .label = "VIN5" },
+	[9] = { .reg = 6, .multiplier = 1, .label = "VIN6" },
+	[10] = { .reg = 7, .multiplier = 1, .label = "VIN7" },
+	[11] = { .reg = 13, .multiplier = 1, .label = "VTT" },
+	[12] = { .reg = 15, .multiplier = 1, .label = "VREF" },
+	[13] = { .reg = 14, .multiplier = 1, .label = "VBAT" },
 };
 
-static struct voltage_reg nct6687_voltage_config_active[NCT6687_NUM_REG_VOLTAGE];
-
-static const char *const nct6687_manual_voltage_labels[] = {
-	"in0", "in1", "in2", "in3", "in4", "in5", "in6",
-	"in7", "in8", "in9", "in10", "in11", "in12", "in13",
+/*
+ * manual=1: the raw reading of voltage register N as inN, for labels and
+ * scaling from an external sensors file.
+ */
+static const struct voltage_reg nct6687_voltage_manual[NCT6687_NUM_REG_VOLTAGE] = {
+	[0] = { .reg = 0, .multiplier = 1, .label = "in0" },
+	[1] = { .reg = 1, .multiplier = 1, .label = "in1" },
+	[2] = { .reg = 2, .multiplier = 1, .label = "in2" },
+	[3] = { .reg = 3, .multiplier = 1, .label = "in3" },
+	[4] = { .reg = 4, .multiplier = 1, .label = "in4" },
+	[5] = { .reg = 5, .multiplier = 1, .label = "in5" },
+	[6] = { .reg = 6, .multiplier = 1, .label = "in6" },
+	[7] = { .reg = 7, .multiplier = 1, .label = "in7" },
+	[8] = { .reg = 8, .multiplier = 1, .label = "in8" },
+	[9] = { .reg = 9, .multiplier = 1, .label = "in9" },
+	[10] = { .reg = 10, .multiplier = 1, .label = "in10" },
+	[11] = { .reg = 11, .multiplier = 1, .label = "in11" },
+	[12] = { .reg = 12, .multiplier = 1, .label = "in12" },
+	[13] = { .reg = 13, .multiplier = 1, .label = "in13" },
 };
 
 static const char *const nct6687_temp_label[] = {
@@ -404,44 +369,91 @@ static const struct nct6687_fan_config nct6687_fan_config_msi_alt[] = {
 	{.reg_rpm = 0x144, .reg_pwm = 0, .reg_pwm_write = 0, .label = "Pump Fan #2"},
 };
 
-enum nct6687_fan_config_type {
-	FAN_CONFIG_DEFAULT = 0,
-	FAN_CONFIG_MSI_ALT1, // some MSI B850, X870, and Z890 boards
-	FAN_CONFIG_ASROCK,   // ASRock boards whose NCT6686D EC is curve-driven
+/*
+ * ASRock boards with the NCT6686D EC (verified on B850I Lightning WiFi) do not
+ * act on the direct PWM registers at 0xA28-0xA2F.  Those read back a constant
+ * 0x80 and the EC rejects the configuration as invalid on CFG_DONE.  Instead
+ * the EC evaluates a 7-point fan curve per channel, based at 0x0B00 with a
+ * stride of 0x18:
+ *
+ *   base + 0x00 .. 0x06   7 temperature points (degrees C)
+ *   base + 0x08 .. 0x15   7 duty points (2 bytes each, value in the low byte)
+ *
+ * Verified against live hardware: interpolating the stored curve at the
+ * channel's source temperature exactly reproduces the duty the EC reports at
+ * 0x160 + index (three channels, three exact matches).
+ *
+ * reg_pwm_write therefore addresses the duty points, which every PWM write
+ * flattens to a single duty (see nct6687_target_points()).  The EC follows the
+ * curve only while the channel's manual-control bit is clear, so this driver
+ * keeps that bit clear and a flattened curve is what manual control means here.
+ */
+static const struct nct6687_fan_config nct6687_fan_config_asrock[] = {
+	{.reg_rpm = 0x140, .reg_pwm = 0x160, .reg_pwm_write = 0xB08, .label = "CPU Fan"},
+	{.reg_rpm = 0x142, .reg_pwm = 0x161, .reg_pwm_write = 0xB20, .label = "Pump Fan"},
+	{.reg_rpm = 0x144, .reg_pwm = 0x162, .reg_pwm_write = 0xB38, .label = "System Fan #1"},
+	{.reg_rpm = 0x146, .reg_pwm = 0x163, .reg_pwm_write = 0xB50, .label = "System Fan #2"},
+	{.reg_rpm = 0x148, .reg_pwm = 0x164, .reg_pwm_write = 0xB68, .label = "System Fan #3"},
+	{.reg_rpm = 0x14A, .reg_pwm = 0x165, .reg_pwm_write = 0xB80, .label = "System Fan #4"},
+	{.reg_rpm = 0x14C, .reg_pwm = 0x166, .reg_pwm_write = 0xB98, .label = "System Fan #5"},
+	{.reg_rpm = 0x14E, .reg_pwm = 0x167, .reg_pwm_write = 0xBB0, .label = "System Fan #6"},
 };
 
+enum nct6687_fan_config_type {
+	FAN_CONFIG_AUTO = 0, /* the board's fan map, chosen by nct6687_resolve_layout() */
+	FAN_CONFIG_DEFAULT,
+	FAN_CONFIG_MSI_ALT1, // some MSI B850, X870, and Z890 boards
+	FAN_CONFIG_ASROCK, // ASRock boards whose NCT6686D EC is curve-driven
+};
+
+static const char *const nct6687_fan_config_names[] = {
+	[FAN_CONFIG_AUTO] = "auto",
+	[FAN_CONFIG_DEFAULT] = "default",
+	[FAN_CONFIG_MSI_ALT1] = "msi_alt1",
+	[FAN_CONFIG_ASROCK] = "asrock",
+};
+
+/* What the driver knows about a board; nct6687_resolve_layout() applies it once at load. */
 struct nct6687_board_data {
-	unsigned int fan_channels;
-	unsigned int default_fan_mask;
+	enum nct6687_fan_config_type fan_config; /* the fan map that fan_config=auto selects */
+	unsigned int fan_channels; /* the most fan channels the board has, in any fan map */
 	unsigned int hidden_voltage_mask;
-	const struct voltage_reg_override *voltage_overrides;
-	unsigned int voltage_override_count;
+	const struct voltage_reg (*voltage_overrides)[NCT6687_NUM_REG_VOLTAGE]; /* NULL: none */
+};
+
+/* Every board that is in neither nct6687_msi_alt_boards nor nct6687_asrock_boards. */
+static const struct nct6687_board_data nct6687_unlisted_board = {
+	.fan_config = FAN_CONFIG_DEFAULT,
+	.fan_channels = NCT6687_NUM_REG_FAN,
 };
 
 static const struct nct6687_board_data nct6687_msi_alt_default = {
+	.fan_config = FAN_CONFIG_MSI_ALT1,
 	.fan_channels = NCT6687_NUM_REG_FAN,
-	.default_fan_mask = NCT6687_FAN_MASK_DEFAULT,
 };
 
 /* MEG Z890 GODLIKE also exposes a verified second pump tachometer. */
 static const struct nct6687_board_data nct6687_msi_alt_dual_pump = {
+	.fan_config = FAN_CONFIG_MSI_ALT1,
 	.fan_channels = NCT6687_NUM_REG_FAN_MAX,
-	.default_fan_mask = NCT6687_FAN_MASK_ALL,
 };
 
 static const struct nct6687_board_data nct6687_ms7e32 = {
+	.fan_config = FAN_CONFIG_MSI_ALT1,
 	.fan_channels = NCT6687_NUM_REG_FAN,
-	.default_fan_mask = NCT6687_FAN_MASK_DEFAULT,
 	.hidden_voltage_mask = BIT(7),
-	.voltage_overrides = nct6687_voltage_ms7e32_overrides,
-	.voltage_override_count = ARRAY_SIZE(nct6687_voltage_ms7e32_overrides),
+	.voltage_overrides = &nct6687_voltage_ms7e32_overrides,
 };
 
 static const struct nct6687_board_data nct6687_b850_tomahawk_max = {
+	.fan_config = FAN_CONFIG_MSI_ALT1,
 	.fan_channels = NCT6687_NUM_REG_FAN,
-	.default_fan_mask = NCT6687_FAN_MASK_DEFAULT,
-	.voltage_overrides = nct6687_voltage_b850_tomahawk_max_overrides,
-	.voltage_override_count = ARRAY_SIZE(nct6687_voltage_b850_tomahawk_max_overrides),
+	.voltage_overrides = &nct6687_voltage_b850_tomahawk_max_overrides,
+};
+
+static const struct nct6687_board_data nct6687_asrock_curve = {
+	.fan_config = FAN_CONFIG_ASROCK,
+	.fan_channels = NCT6687_NUM_REG_FAN,
 };
 
 #define NCT6687_DMI_BOARD(_name) { \
@@ -484,7 +496,10 @@ static const struct dmi_system_id nct6687_msi_alt_boards[] = {
 	NCT6687_DMI_BOARD("MPG B850 EDGE TI WIFI (MS-7E62)"),
 	NCT6687_DMI_BOARD("MPG B850I EDGE TI WIFI (MS-7E79)"),
 	NCT6687_DMI_BOARD("B850MPOWER (MS-7E83)"),
-	NCT6687_DMI_BOARD("PRO B850-S WIFI6E (MS-7E80)"),
+	{
+		.matches = { DMI_MATCH(DMI_BOARD_NAME, "PRO B850-S WIFI6E (MS-7E80)") },
+		.driver_data = (void *)&nct6687_b850_tomahawk_max,
+	},
 
 	// B860 Series
 	NCT6687_DMI_BOARD("MAG B860M MORTAR WIFI (MS-7E40)"),
@@ -524,174 +539,99 @@ static const struct dmi_system_id nct6687_msi_alt_boards[] = {
 	{},
 };
 
-
 /*
- * ASRock boards with the NCT6686D EC (verified on B850I Lightning WiFi) do not
- * act on the direct PWM registers at 0xA28-0xA2F.  Those read back a constant
- * 0x80 and the EC rejects the configuration as invalid on CFG_DONE.  Instead
- * the EC evaluates a 7-point fan curve per channel, based at 0x0B00 with a
- * stride of 0x18:
- *
- *   base + 0x00 .. 0x06   7 temperature points (degrees C)
- *   base + 0x08 .. 0x15   7 duty points (2 bytes each, value in the low byte)
- *
- * Verified against live hardware: interpolating the stored curve at the
- * channel's source temperature exactly reproduces the duty the EC reports at
- * 0x160 + index (three channels, three exact matches).
- *
- * reg_pwm_write therefore addresses the duty array, so nct6687_write_all_curve()
- * flattens the curve to implement a fixed duty.
+ * ASRock boards whose NCT6686D EC needs fan_config=asrock.  Not every ASRock
+ * NCT6686D board does (the W790 WS R2.0 works with the default map), so only
+ * boards this has been verified on belong here; fan_config=asrock tests others.
  */
-static const struct nct6687_fan_config nct6687_fan_config_asrock[] = {
-	{.reg_rpm = 0x140, .reg_pwm = 0x160, .reg_pwm_write = 0x0B08, .label = "CPU Fan"},
-	{.reg_rpm = 0x142, .reg_pwm = 0x161, .reg_pwm_write = 0x0B20, .label = "Pump Fan"},
-	{.reg_rpm = 0x144, .reg_pwm = 0x162, .reg_pwm_write = 0x0B38, .label = "System Fan #1"},
-	{.reg_rpm = 0x146, .reg_pwm = 0x163, .reg_pwm_write = 0x0B50, .label = "System Fan #2"},
-	{.reg_rpm = 0x148, .reg_pwm = 0x164, .reg_pwm_write = 0x0B68, .label = "System Fan #3"},
-	{.reg_rpm = 0x14A, .reg_pwm = 0x165, .reg_pwm_write = 0x0B80, .label = "System Fan #4"},
-	{.reg_rpm = 0x14C, .reg_pwm = 0x166, .reg_pwm_write = 0x0B98, .label = "System Fan #5"},
-	{.reg_rpm = 0x14E, .reg_pwm = 0x167, .reg_pwm_write = 0x0BB0, .label = "System Fan #6"},
+static const struct dmi_system_id nct6687_asrock_boards[] = {
+	{
+		.matches = {
+			DMI_MATCH(DMI_BOARD_VENDOR, "ASRock"),
+			DMI_MATCH(DMI_BOARD_NAME, "B850I Lightning WiFi"),
+		},
+		.driver_data = (void *)&nct6687_asrock_curve,
+	},
+	{},
 };
 
-/*
- * ASRock boards confirmed to need the curve-based PWM path.  Only boards this
- * has actually been verified on belong here; the mapping can also be forced
- * with fan_config=asrock for testing on other ASRock NCT6686D boards.
- */
-#define NCT6687_DMI_ASROCK_BOARD(_name) { \
-	.matches = { \
-		DMI_MATCH(DMI_BOARD_VENDOR, "ASRock"), \
-		DMI_MATCH(DMI_BOARD_NAME, _name), \
-	}, \
-}
+static enum nct6687_fan_config_type nct6687_fan_config_type = FAN_CONFIG_AUTO;
 
-static const struct dmi_system_id nct6687_asrock_curve_boards[] = {
-	NCT6687_DMI_ASROCK_BOARD("B850I Lightning WiFi"),
-	{}
-};
+/* The fan map and voltage inputs in use, worked out once at load by nct6687_resolve_layout(). */
+static struct {
+	const struct nct6687_fan_config *fans;
+	unsigned int fan_channels;
+	const struct voltage_reg *voltage[NCT6687_NUM_REG_VOLTAGE];
+	unsigned int hidden_voltage_mask;
+} nct6687_layout __ro_after_init;
 
-static bool nct6687_match_asrock_board(void)
+static void __init nct6687_resolve_layout(void)
 {
-	return dmi_first_match(nct6687_asrock_curve_boards) != NULL;
-}
-
-static const struct nct6687_board_data *nct6687_board;
-
-static int nct6687_fan_config_type = FAN_CONFIG_DEFAULT; // default
-
-static bool nct6687_uses_asrock_curve(void)
-{
-	return nct6687_fan_config_type == FAN_CONFIG_ASROCK;
-}
-
-static const struct nct6687_fan_config *nct6687_fan_config_active =
-	nct6687_fan_config_default;
-
-static const struct nct6687_board_data *nct6687_match_board(void)
-{
-	const struct dmi_system_id *match;
-
-	match = dmi_first_match(nct6687_msi_alt_boards);
-	if (!match)
-		return NULL;
-
-	return match->driver_data ?: &nct6687_msi_alt_default;
-}
-
-static void nct6687_select_voltage_config(void)
-{
-	const struct nct6687_board_data *board = nct6687_board;
+	const struct dmi_system_id *match = dmi_first_match(nct6687_msi_alt_boards) ?:
+					    dmi_first_match(nct6687_asrock_boards);
+	const struct nct6687_board_data *board = &nct6687_unlisted_board;
+	bool chosen_by_board = nct6687_fan_config_type == FAN_CONFIG_AUTO;
+	const char *board_name = dmi_get_system_info(DMI_BOARD_NAME);
+	unsigned int map_channels;
 	unsigned int i;
 
-	for (i = 0; i < NCT6687_NUM_REG_VOLTAGE; i++)
-		nct6687_voltage_config_active[i] = nct6687_voltage_definition[i];
+	if (match)
+		board = match->driver_data ?: &nct6687_msi_alt_default;
 
-	if (!board || !board->voltage_overrides)
-		return;
+	/* Stored back into the fan_config parameter, so that it reads the map in use. */
+	if (chosen_by_board)
+		nct6687_fan_config_type = board->fan_config;
 
-	for (i = 0; i < board->voltage_override_count; i++) {
-		const struct voltage_reg_override *override =
-			&board->voltage_overrides[i];
-
-		if (WARN_ON(override->channel >= NCT6687_NUM_REG_VOLTAGE))
-			continue;
-
-		nct6687_voltage_config_active[override->channel].reg = override->reg;
-		nct6687_voltage_config_active[override->channel].multiplier =
-			override->multiplier;
-		nct6687_voltage_config_active[override->channel].label = override->label;
+	if (nct6687_fan_config_type == FAN_CONFIG_MSI_ALT1) {
+		nct6687_layout.fans = nct6687_fan_config_msi_alt;
+		map_channels = ARRAY_SIZE(nct6687_fan_config_msi_alt);
+	} else if (nct6687_fan_config_type == FAN_CONFIG_ASROCK) {
+		nct6687_layout.fans = nct6687_fan_config_asrock;
+		map_channels = ARRAY_SIZE(nct6687_fan_config_asrock);
+	} else {
+		nct6687_layout.fans = nct6687_fan_config_default;
+		map_channels = ARRAY_SIZE(nct6687_fan_config_default);
 	}
+	/* Pump Fan #2 is only in the msi_alt1 map, and only the board verified to have it shows it. */
+	nct6687_layout.fan_channels = min(map_channels, board->fan_channels);
+
+	for (i = 0; i < NCT6687_NUM_REG_VOLTAGE; i++) {
+		const struct voltage_reg *override =
+			board->voltage_overrides ? &(*board->voltage_overrides)[i] : NULL;
+
+		if (manual)
+			nct6687_layout.voltage[i] = &nct6687_voltage_manual[i];
+		else if (override && override->label)
+			nct6687_layout.voltage[i] = override;
+		else
+			nct6687_layout.voltage[i] = &nct6687_voltage_definition[i];
+	}
+	/* manual=1 shows every raw input. */
+	nct6687_layout.hidden_voltage_mask = manual ? 0 : board->hidden_voltage_mask;
+
+	pr_info("active fan config=%s (%s), %u fan channels, MSI fan brute force %s, fan mask=0x%x, temp mask=0x%x, board \"%s\"\n",
+		nct6687_fan_config_names[nct6687_fan_config_type],
+		!chosen_by_board ? "set by fan_config" :
+		board == &nct6687_asrock_curve ? "listed ASRock board" :
+		match ? "listed MSI board" : "unlisted board",
+		nct6687_layout.fan_channels, msi_fan_brute_force ? "enabled" : "disabled",
+		fan_mask, temp_mask, board_name ?: "unknown");
 }
-
-static int nct6687_msi_alt_channels(void)
-{
-	const struct nct6687_board_data *board = nct6687_board;
-
-	if (!board)
-		board = nct6687_match_board();
-	if (!board)
-		return NCT6687_NUM_REG_FAN;
-
-	if (fan_mask == NCT6687_FAN_MASK_UNSET)
-		fan_mask = board->default_fan_mask;
-
-	return board->fan_channels;
-}
-
-/* PWM/control arrays remain fixed; board data may add tachometer channels. */
-static int nct6687_fan_channels = NCT6687_NUM_REG_FAN;
 
 static int nct6687_fan_config_op_write_handler(const char *val, const struct kernel_param *kp)
 {
-	char valcp[16];
-	char *s;
+	int type = sysfs_match_string(nct6687_fan_config_names, val);
 
-	strscpy(valcp, val, sizeof(valcp));
-
-	s = strstrip(valcp);
-
-	if (!strcmp(s, "default")) {
-		nct6687_fan_config_type = FAN_CONFIG_DEFAULT;
-		nct6687_fan_config_active = nct6687_fan_config_default;
-		nct6687_fan_channels = NCT6687_NUM_REG_FAN;
-	} else if (!strcmp(s, "msi_alt1")) {
-		nct6687_fan_config_type = FAN_CONFIG_MSI_ALT1;
-		nct6687_fan_config_active = nct6687_fan_config_msi_alt;
-		nct6687_fan_channels = nct6687_msi_alt_channels();
-	} else if (!strcmp(s, "asrock")) {
-		nct6687_fan_config_type = FAN_CONFIG_ASROCK;
-		nct6687_fan_config_active = nct6687_fan_config_asrock;
-		nct6687_fan_channels = NCT6687_NUM_REG_FAN;
-	} else {
-		return -EINVAL;
-	}
+	if (type < 0)
+		return type;
+	nct6687_fan_config_type = type;
 
 	return 0;
 }
 
 static int nct6687_fan_config_op_read_handler(char *buffer, const struct kernel_param *kp)
 {
-	const char *config;
-
-	switch (nct6687_fan_config_type) {
-	case FAN_CONFIG_DEFAULT:
-		config = "default";
-		break;
-
-	case FAN_CONFIG_MSI_ALT1:
-		config = "msi_alt1";
-		break;
-
-	case FAN_CONFIG_ASROCK:
-		config = "asrock";
-		break;
-
-	default:
-		config = "error";
-		break;
-	}
-
-	return sprintf(buffer, "%s\n", config);
+	return sysfs_emit(buffer, "%s\n", nct6687_fan_config_names[nct6687_fan_config_type]);
 }
 
 static const struct kernel_param_ops nct6687_fan_config_op_ops = {
@@ -699,32 +639,32 @@ static const struct kernel_param_ops nct6687_fan_config_op_ops = {
 	.get = nct6687_fan_config_op_read_handler};
 
 /*
- * fan_config is intentionally a boot-time parameter only (perm 0444 —
- * world-readable, not writable from sysfs). nct6687_fan_config_active
- * is a globally-shared pointer that sysfs reader paths dereference
- * lock-free for every fan/pwm access; allowing runtime writes via
- * `echo msi_alt1 > /sys/module/nct6687/parameters/fan_config` races
- * those readers and can produce torn pointer reads on 32-bit hosts
- * and stale register addresses mid-EC-transaction on 64-bit hosts.
- *
- * The .set callback is still wired up because the kernel param core
- * calls it for `insmod nct6687.ko fan_config=msi_alt1` at module load
- * time, which is the only point at which switching the active config
- * is safe (before the platform_device is probed and before any reader
- * exists).
+ * fan_config is read only at load (perm 0444): nct6687_resolve_layout() turns
+ * it into nct6687_layout once, before any device exists.
  */
 module_param_cb(fan_config, &nct6687_fan_config_op_ops, NULL, 0444);
-MODULE_PARM_DESC(fan_config, "Fan register mapping (default, msi_alt1 or asrock)");
+MODULE_PARM_DESC(fan_config, "Fan register mapping: auto (the board's map, the default), default, msi_alt1 or asrock");
 
 /* ------------------------------------------------------- */
+
+/* A channel's state from before this driver's first change, restored on release. */
+struct nct6687_saved_control {
+	bool saved; /* the fields below hold the state to restore */
+	bool manual_control; /* the channel's bit in NCT6687_REG_FAN_CTRL_MODE */
+	u8 target[NCT6687_FAN_CURVE_POINTS]; /* PWM target; only target[0] without curve writes */
+};
+
 struct nct6687_data {
 	int addr; /* IO base of EC space */
-	int sioreg; /* SIO register */
 	enum kinds kind;
 
 	struct device *dev;
-	const struct attribute_group *extra_groups[2];
 
+	/*
+	 * Also held across the fan-config handshake, sleeps included: every EC
+	 * access is a page/index/data sequence on shared ports, and a handshake
+	 * must not interleave with a sensor read.
+	 */
 	struct mutex update_lock;	/* used to protect sensor updates */
 	bool valid;					/* true if following fields are valid */
 	unsigned long last_updated; /* In jiffies */
@@ -741,50 +681,27 @@ struct nct6687_data {
 
 	/* Fan attribute values */
 	u16 rpm[NCT6687_NUM_REG_FAN_MAX];
-	u8 _initialFanControlMode[NCT6687_NUM_REG_FAN];
-	u8 _initialFanPwmCommand[NCT6687_NUM_REG_FAN];
-	u8 _initialFanCurve[NCT6687_NUM_REG_FAN][NCT6687_FAN_CURVE_POINTS];
-	bool _restoreDefaultFanControlRequired[NCT6687_NUM_REG_FAN];
+	struct nct6687_saved_control saved[NCT6687_NUM_REG_FAN];
 	/*
-	 * Emulated manual-control state for curve-driven ASRock channels.  The
-	 * driver keeps the EC in automatic mode there (see
-	 * nct6687_asrock_force_ec_auto), so this flag is what distinguishes a
-	 * flattened curve from the firmware curve.  A manual-control bit that is
-	 * nevertheless set (left behind by firmware or a previous driver
-	 * instance) is reported as manual too and cleared by writing auto mode.
+	 * Protected by update_lock, which is also held to queue or cancel the
+	 * work: every deadline change queues the work at that deadline.
 	 */
-	bool asrock_manual[NCT6687_NUM_REG_FAN];
-	/*
-	 * Serializes watchdog state changes with delayed-work operations.
-	 * Lock ordering: fan_watchdog_lock, then update_lock.
-	 */
-	struct mutex fan_watchdog_lock;
 	struct delayed_work fan_watchdog_work;
 	unsigned long fan_watchdog_deadline;
 	unsigned int fan_watchdog_timeout;
-	bool removing; /* Protected by update_lock. */
 
 	u8 pwm[NCT6687_NUM_REG_PWM];
 	enum pwm_enable pwm_enable[NCT6687_NUM_REG_PWM];
 
 	/* Remember extra register values over suspend/resume */
 	u8 hwm_cfg;
+	/* The duty last written to each pwmN, which an ASRock channel holds as a flat curve. */
+	u8 manual_pwm[NCT6687_NUM_REG_PWM];
 };
 
 struct nct6687_sio_data {
-	int sioreg;
 	enum kinds kind;
 };
-
-static bool nct6687_save_fan_control(struct nct6687_data *data, int index);
-static bool nct6687_restore_fan_pwm(struct nct6687_data *data, int index);
-static bool nct6687_restore_fan_control(struct nct6687_data *data, int index);
-
-static const char *nct6687_voltage_label(int index)
-{
-	return manual ? nct6687_manual_voltage_labels[index] :
-		nct6687_voltage_config_active[index].label;
-}
 
 static u16 nct6687_read(struct nct6687_data *data, u16 address)
 {
@@ -817,8 +734,22 @@ static void nct6687_write(struct nct6687_data *data, u16 address, u16 value)
 	outb_p(value, data->addr + EC_SPACE_DATA_REGISTER_OFFSET);
 }
 
+static bool nct6687_uses_msi_fan_curve(int index)
+{
+	return index >= NCT6687_FIRST_SYSTEM_FAN_INDEX &&
+	       nct6687_fan_config_type == FAN_CONFIG_MSI_ALT1 &&
+	       msi_fan_brute_force;
+}
+
+/* Every channel of fan_config=asrock is driven by its fan curve. */
+static bool nct6687_uses_asrock_curve(void)
+{
+	return nct6687_fan_config_type == FAN_CONFIG_ASROCK;
+}
+
 /*
- * Write PWM value to all 7 points of the MSI fan curve.
+ * A fan's PWM target is its reg_pwm_write register, or with curve writes the
+ * first register of all 7 points of the MSI or ASRock fan curve.
  *
  * On some MSI boards with NCT6687D, system fans (index >= 2) only respond
  * to changes in the fan curve registers, not to direct PWM writes.
@@ -834,68 +765,52 @@ static void nct6687_write(struct nct6687_data *data, u16 address, u16 value)
  * Based on LibreHardwareMonitor implementation (count += 2 loop):
  * https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/commit/a55a7a772e5fee7a91f277b01032dc1e8a225e7c
  */
-static void nct6687_write_all_curve(struct nct6687_data *data, u16 base_address, u8 value)
+static unsigned int nct6687_target_points(int index)
 {
-	int i;
-	// Write to register0 of all 7 curve points (skipping register1)
-	for (i = 0; i < NCT6687_FAN_CURVE_POINTS; i++)
-		nct6687_write(data, base_address + (i * NCT6687_FAN_CURVE_POINT_SIZE), value);
+	return nct6687_uses_msi_fan_curve(index) || nct6687_uses_asrock_curve() ?
+	       NCT6687_FAN_CURVE_POINTS : 1;
 }
 
-/*
- * True when PWM changes must be written as a flattened fan curve rather than a
- * single duty byte.  MSI's alternative mapping needs this for the system fans;
- * on ASRock's NCT6686D every channel is curve-driven.
- */
-static bool nct6687_uses_curve_write(int index)
+static u16 nct6687_target_register(int index, unsigned int point)
 {
-	if (nct6687_uses_asrock_curve())
+	return NCT6687_REG_PWM_WRITE(index) + point * NCT6687_FAN_CURVE_POINT_SIZE;
+}
+
+static void nct6687_read_target(struct nct6687_data *data, int index, u8 *target)
+{
+	unsigned int i;
+
+	for (i = 0; i < nct6687_target_points(index); i++)
+		target[i] = nct6687_read(data, nct6687_target_register(index, i));
+}
+
+/* Writes the points that differ and returns true when every point holds its value. */
+static bool nct6687_write_target(struct nct6687_data *data, int index, const u8 *target)
+{
+	unsigned int points = nct6687_target_points(index);
+	bool changed = false;
+	unsigned int i;
+
+	for (i = 0; i < points; i++) {
+		u16 reg = nct6687_target_register(index, i);
+
+		if (nct6687_read(data, reg) != target[i]) {
+			nct6687_write(data, reg, target[i]);
+			changed = true;
+		}
+	}
+
+	if (!changed)
 		return true;
 
-	return index >= NCT6687_FIRST_SYSTEM_FAN_INDEX &&
-	       nct6687_fan_config_type == FAN_CONFIG_MSI_ALT1 &&
-	       msi_fan_brute_force;
-}
-
-static bool nct6687_curve_matches(struct nct6687_data *data, u16 base_address, u8 value)
-{
-	int i;
-
-	for (i = 0; i < NCT6687_FAN_CURVE_POINTS; i++) {
-		if (nct6687_read(data, base_address + (i * NCT6687_FAN_CURVE_POINT_SIZE)) != value)
+	for (i = 0; i < points; i++) {
+		if (nct6687_read(data, nct6687_target_register(index, i)) != target[i]) {
+			pr_err("Failed to verify fan %d PWM target\n", index);
 			return false;
+		}
 	}
 
 	return true;
-}
-
-static bool nct6687_curve_equals(struct nct6687_data *data, u16 base_address, const u8 *curve)
-{
-	int i;
-
-	for (i = 0; i < NCT6687_FAN_CURVE_POINTS; i++) {
-		if (nct6687_read(data, base_address +
-				 (i * NCT6687_FAN_CURVE_POINT_SIZE)) != curve[i])
-			return false;
-	}
-
-	return true;
-}
-
-static void nct6687_read_curve(struct nct6687_data *data, u16 base_address, u8 *curve)
-{
-	int i;
-
-	for (i = 0; i < NCT6687_FAN_CURVE_POINTS; i++)
-		curve[i] = nct6687_read(data, base_address + (i * NCT6687_FAN_CURVE_POINT_SIZE));
-}
-
-static void nct6687_write_curve(struct nct6687_data *data, u16 base_address, const u8 *curve)
-{
-	int i;
-
-	for (i = 0; i < NCT6687_FAN_CURVE_POINTS; i++)
-		nct6687_write(data, base_address + (i * NCT6687_FAN_CURVE_POINT_SIZE), curve[i]);
 }
 
 static void nct6687_update_temperatures(struct nct6687_data *data)
@@ -928,42 +843,36 @@ static void nct6687_update_voltage(struct nct6687_data *data)
 
 	/* Measured voltages and limits */
 	for (index = 0; index < NCT6687_NUM_REG_VOLTAGE; index++) {
-		s16 reg = manual ? index : nct6687_voltage_config_active[index].reg;
-		s16 high = nct6687_read(data, NCT6687_REG_VOLTAGE(reg)) * 16;
-		s16 low = ((u16)nct6687_read(data, NCT6687_REG_VOLTAGE(reg) + 1)) >> 4;
+		const struct voltage_reg *input = nct6687_layout.voltage[index];
+		s16 high = nct6687_read(data, NCT6687_REG_VOLTAGE(input->reg)) * 16;
+		s16 low = ((u16)nct6687_read(data, NCT6687_REG_VOLTAGE(input->reg) + 1)) >> 4;
 		s16 value = low + high;
 		/*
 		 * value (max 4095) * multiplier (12 for +12V rail) reaches
 		 * ~49140 mV, which overflows s16. Use s32 to keep rail values
 		 * correct under worst-case inputs.
 		 */
-		s32 voltage = manual ? value :
-			value * nct6687_voltage_config_active[index].multiplier;
+		s32 voltage = value * input->multiplier;
 
 		data->voltage[index] = voltage;
 
 		pr_debug("%s[%d], %s, reg=%d, addr=0x%04x, value=%d, voltage=%d\n",
-			 __func__, index, nct6687_voltage_label(index), reg,
-			 NCT6687_REG_VOLTAGE(reg), value, voltage);
+			 __func__, index, input->label, input->reg,
+			 NCT6687_REG_VOLTAGE(input->reg), value, voltage);
 	}
 
 	pr_debug("nct6687_update_voltage\n");
 }
 
-static enum pwm_enable nct6687_get_pwm_enable(struct nct6687_data *data, int index)
+/*
+ * A set manual-control bit is manual control on every board.  The ASRock curve
+ * is followed only with the bit clear, so there this driver keeps it clear and
+ * a channel it holds (with a flattened curve) is in manual control as well.
+ */
+static enum pwm_enable nct6687_pwm_enable_of(const struct nct6687_data *data, u8 ctrl_mode,
+					     int index)
 {
-	u16 bit_mask = BIT(index);
-
-	/*
-	 * A set manual-control bit means the EC is not following its curve on
-	 * any board.  Curve-driven ASRock channels normally keep the bit clear
-	 * and emulate manual control in software, so either state is manual
-	 * there.
-	 */
-	if (nct6687_read(data, NCT6687_REG_FAN_CTRL_MODE(index)) & bit_mask)
-		return manual_mode;
-
-	if (nct6687_uses_asrock_curve() && data->asrock_manual[index])
+	if ((ctrl_mode & BIT(index)) || (nct6687_uses_asrock_curve() && data->saved[index].saved))
 		return manual_mode;
 
 	return auto_mode;
@@ -971,10 +880,11 @@ static enum pwm_enable nct6687_get_pwm_enable(struct nct6687_data *data, int ind
 
 static void nct6687_update_fans(struct nct6687_data *data)
 {
+	u8 ctrl_mode;
 	int i;
 
 	/* tachometer-only channels included (no PWM state touched here) */
-	for (i = 0; i < nct6687_fan_channels; i++) {
+	for (i = 0; i < nct6687_layout.fan_channels; i++) {
 		u16 rpm;
 
 		if (!NCT6687_FAN_ENABLED(i))
@@ -987,12 +897,13 @@ static void nct6687_update_fans(struct nct6687_data *data)
 		pr_debug("%s[%d], rpm=%d", __func__, i, rpm);
 	}
 
+	ctrl_mode = nct6687_read(data, NCT6687_REG_FAN_CTRL_MODE);
 	for (i = 0; i < NCT6687_NUM_REG_PWM; i++) {
 		if (!NCT6687_FAN_ENABLED(i))
 			continue;
 
 		data->pwm[i] = nct6687_read(data, NCT6687_REG_PWM(i));
-		data->pwm_enable[i] = nct6687_get_pwm_enable(data, i);
+		data->pwm_enable[i] = nct6687_pwm_enable_of(data, ctrl_mode, i);
 
 		pr_debug("%s[%d], pwm=%d", __func__, i, data->pwm[i]);
 	}
@@ -1023,10 +934,17 @@ static struct nct6687_data *nct6687_update_device(struct device *dev)
 	return data;
 }
 
-/* Returns true on success and false on timeout. */
-static bool start_fan_cfg_update(struct nct6687_data *data, int fan)
+/* True while the EC is still in a configuration phase or has a request pending. */
+static bool nct6687_cfg_busy(struct nct6687_data *data)
 {
-	int i;
+	return (nct6687_read(data, NCT6687_REG_FAN_ENGINE_STS) & NCT6687_FAN_CFG_PHASE) ||
+	       (nct6687_read(data, NCT6687_REG_FAN_PWM_COMMAND) & NCT6687_FAN_CFG_REQ);
+}
+
+/* Returns true on success and false on timeout. */
+static bool start_fan_cfg_update(struct nct6687_data *data)
+{
+	bool busy;
 	u8 engsts;
 
 	engsts = nct6687_read(data, NCT6687_REG_FAN_ENGINE_STS);
@@ -1037,29 +955,19 @@ static bool start_fan_cfg_update(struct nct6687_data *data, int fan)
 	}
 
 	/* Wait up to a second until config phase is done and config request is clear. */
-	for (i = 0; i < 1000; i++) {
-		if (!(nct6687_read(data, NCT6687_REG_FAN_ENGINE_STS) & NCT6687_FAN_CFG_PHASE) &&
-			!(nct6687_read(data, NCT6687_REG_FAN_PWM_COMMAND(fan)) & NCT6687_FAN_CFG_REQ))
-			break;
-		msleep(1);
-	}
-
-	if (i == 1000) {
+	if (read_poll_timeout(nct6687_cfg_busy, busy, !busy, USEC_PER_MSEC,
+			      USEC_PER_SEC, false, data)) {
 		pr_err("EC is stuck in configuration phase for too long\n");
 		return false;
 	}
 
-	nct6687_write(data, NCT6687_REG_FAN_PWM_COMMAND(fan), NCT6687_FAN_CFG_REQ);
+	nct6687_write(data, NCT6687_REG_FAN_PWM_COMMAND, NCT6687_FAN_CFG_REQ);
 
 	/* Wait up to a second until EC enters config phase and unlocks the register set. */
-	for (i = 0; i < 1000; i++) {
-		engsts = nct6687_read(data, NCT6687_REG_FAN_ENGINE_STS);
-		if (!(engsts & NCT6687_FAN_CFG_LOCK) && (engsts & NCT6687_FAN_CFG_PHASE))
-			break;
-		msleep(1);
-	}
-
-	if (i == 1000) {
+	if (read_poll_timeout(nct6687_read, engsts,
+			      !(engsts & NCT6687_FAN_CFG_LOCK) && (engsts & NCT6687_FAN_CFG_PHASE),
+			      USEC_PER_MSEC, USEC_PER_SEC, false,
+			      data, NCT6687_REG_FAN_ENGINE_STS)) {
 		pr_err("Failed to gain access to fan configuration registers\n");
 		return false;
 	}
@@ -1067,9 +975,8 @@ static bool start_fan_cfg_update(struct nct6687_data *data, int fan)
 	return true;
 }
 
-static bool finish_fan_cfg_update(struct nct6687_data *data, int fan)
+static bool finish_fan_cfg_update(struct nct6687_data *data)
 {
-	int i;
 	u8 engsts;
 	u8 donecmd;
 	bool success = true;
@@ -1089,17 +996,12 @@ static bool finish_fan_cfg_update(struct nct6687_data *data, int fan)
 	 */
 	donecmd = data->kind == nct6683 ? 0x00 : NCT6687_FAN_CFG_DONE;
 
-	nct6687_write(data, NCT6687_REG_FAN_PWM_COMMAND(fan), donecmd);
+	nct6687_write(data, NCT6687_REG_FAN_PWM_COMMAND, donecmd);
 
 	/* Wait up to a second until EC checks new configuration. */
-	for (i = 0; i < 1000; i++) {
-		engsts = nct6687_read(data, NCT6687_REG_FAN_ENGINE_STS);
-		if (engsts & NCT6687_FAN_CFG_CHECK_DONE)
-			break;
-		msleep(1);
-	}
-
-	if (i == 1000) {
+	if (read_poll_timeout(nct6687_read, engsts, engsts & NCT6687_FAN_CFG_CHECK_DONE,
+			      USEC_PER_MSEC, USEC_PER_SEC, false,
+			      data, NCT6687_REG_FAN_ENGINE_STS)) {
 		pr_err("Failed waiting for new configuration to be accepted\n");
 		success = false;
 	}
@@ -1117,75 +1019,134 @@ static bool finish_fan_cfg_update(struct nct6687_data *data, int fan)
 	return success;
 }
 
-/*
- * The ASRock EC evaluates the fan curve only while the channel is in automatic
- * mode.  With the manual-control bit set it drives the fan from the inert
- * 0xA28+ byte (which reads back a constant 0x80) and ignores the curve
- * entirely, so clear the bit before relying on a curve write.
- *
- * Must be called inside a fan configuration phase.
- */
-static bool nct6687_asrock_force_ec_auto(struct nct6687_data *data, int index)
+/* Sets or clears the channel's manual-control bit; nct6687_refresh_fan_state() verifies it. */
+static void nct6687_write_manual_bit(struct nct6687_data *data, int index, bool manual_control)
 {
-	u8 bit_mask = BIT(index);
-	u8 mode;
+	u8 mode = nct6687_read(data, NCT6687_REG_FAN_CTRL_MODE);
 
-	mode = nct6687_read(data, NCT6687_REG_FAN_CTRL_MODE(index));
-	if (!(mode & bit_mask))
-		return true;
+	if (manual_control)
+		mode |= BIT(index);
+	else
+		mode &= ~BIT(index);
+	nct6687_write(data, NCT6687_REG_FAN_CTRL_MODE, mode);
+}
 
-	nct6687_write(data, NCT6687_REG_FAN_CTRL_MODE(index), (u8)(mode & ~bit_mask));
+/* The manual-control bit that gives manual_control; the ASRock curve needs it clear. */
+static bool nct6687_manual_bit(bool manual_control)
+{
+	return manual_control && !nct6687_uses_asrock_curve();
+}
 
-	mode = nct6687_read(data, NCT6687_REG_FAN_CTRL_MODE(index));
-	if (mode & bit_mask) {
-		pr_err("Failed to clear EC manual-control bit for fan %d\n", index);
+/*
+ * Re-reads the channel's cached PWM state after this driver changed it, so a
+ * read never returns the state from before the change, and returns true when
+ * the channel's manual-control bit is manual_bit.  Called after the
+ * configuration handshake, so it also catches a bit the EC changed on CFG_DONE.
+ */
+static bool nct6687_refresh_fan_state(struct nct6687_data *data, int index, bool manual_bit)
+{
+	u8 ctrl_mode;
+
+	data->pwm[index] = nct6687_read(data, NCT6687_REG_PWM(index));
+	ctrl_mode = nct6687_read(data, NCT6687_REG_FAN_CTRL_MODE);
+	data->pwm_enable[index] = nct6687_pwm_enable_of(data, ctrl_mode, index);
+	if (!!(ctrl_mode & BIT(index)) != manual_bit) {
+		pr_err("Failed to verify fan %d control mode\n", index);
 		return false;
 	}
 
 	return true;
 }
 
-/* Flatten an ASRock channel's curve to a single duty. */
-static bool nct6687_asrock_apply_flat_curve(struct nct6687_data *data, int index, u8 duty)
+/*
+ * Ends this driver's manual-control session on the channel, once its
+ * manual-control bit is verified to be manual_bit.  From then on pwm_enable
+ * follows that bit alone, also on the ASRock curve.
+ */
+static void nct6687_end_fan_control(struct nct6687_data *data, int index, bool manual_bit)
+{
+	data->saved[index].saved = false;
+	data->pwm_enable[index] = manual_bit ? manual_mode : auto_mode;
+}
+
+/*
+ * Records the channel's state before this driver's first change. Call it inside
+ * a configuration handshake and before that change, so that a change that fails
+ * halfway can still be undone.
+ */
+static void nct6687_save_fan_control(struct nct6687_data *data, int index)
+{
+	struct nct6687_saved_control *saved = &data->saved[index];
+
+	if (saved->saved)
+		return;
+
+	saved->manual_control = nct6687_read(data, NCT6687_REG_FAN_CTRL_MODE) & BIT(index);
+	nct6687_read_target(data, index, saved->target);
+	saved->saved = true;
+
+	pr_debug("Saved fan %d state: manual=%d, PWM target %*ph\n", index,
+		 saved->manual_control, nct6687_target_points(index), saved->target);
+}
+
+/* Writes the saved PWM target back; true when nothing is saved. */
+static bool nct6687_restore_fan_pwm(struct nct6687_data *data, int index)
 {
 	bool success;
 
-	if (!start_fan_cfg_update(data, index))
+	if (!data->saved[index].saved)
+		return true;
+
+	if (!start_fan_cfg_update(data))
 		return false;
 
-	if (!nct6687_asrock_force_ec_auto(data, index)) {
-		finish_fan_cfg_update(data, index);
-		return false;
-	}
+	success = nct6687_write_target(data, index, data->saved[index].target);
 
-	nct6687_write_all_curve(data, NCT6687_REG_PWM_WRITE(index), duty);
-	success = nct6687_curve_matches(data, NCT6687_REG_PWM_WRITE(index), duty);
-	if (!success)
-		pr_err("Failed to verify fan %d curve write\n", index);
-
-	if (!finish_fan_cfg_update(data, index))
+	if (!finish_fan_cfg_update(data))
 		success = false;
 
 	return success;
 }
 
-/*
- * Return a curve-driven ASRock channel to EC automatic mode.  Skips the
- * configuration handshake when the manual-control bit is already clear.
- */
-static bool nct6687_asrock_set_ec_auto(struct nct6687_data *data, int index)
+/* Restores the saved PWM target and control mode; true when nothing is saved. */
+static bool nct6687_restore_fan_control(struct nct6687_data *data, int index)
 {
-	bool success;
+	struct nct6687_saved_control *saved = &data->saved[index];
 
-	if (!(nct6687_read(data, NCT6687_REG_FAN_CTRL_MODE(index)) & BIT(index)))
+	if (!saved->saved)
 		return true;
 
-	if (!start_fan_cfg_update(data, index))
+	if (!nct6687_restore_fan_pwm(data, index))
 		return false;
 
-	success = nct6687_asrock_force_ec_auto(data, index);
+	nct6687_write_manual_bit(data, index, saved->manual_control);
+	if (!nct6687_refresh_fan_state(data, index, saved->manual_control))
+		return false;
 
-	if (!finish_fan_cfg_update(data, index))
+	nct6687_end_fan_control(data, index, saved->manual_control);
+
+	return true;
+}
+
+/* Takes manual control of the channel at duty val; called with update_lock held. */
+static bool nct6687_set_pwm(struct nct6687_data *data, int index, u8 val)
+{
+	u8 target[NCT6687_FAN_CURVE_POINTS];
+	bool success;
+
+	if (!start_fan_cfg_update(data))
+		return false;
+
+	nct6687_save_fan_control(data, index);
+	nct6687_write_manual_bit(data, index, nct6687_manual_bit(true));
+	memset(target, val, sizeof(target));
+	success = nct6687_write_target(data, index, target);
+	data->manual_pwm[index] = val;
+
+	if (!finish_fan_cfg_update(data))
+		success = false;
+
+	if (!nct6687_refresh_fan_state(data, index, nct6687_manual_bit(true)))
 		success = false;
 
 	return success;
@@ -1194,72 +1155,13 @@ static bool nct6687_asrock_set_ec_auto(struct nct6687_data *data, int index)
 static int nct6687_write_pwm(struct device *dev, int index, long val)
 {
 	struct nct6687_data *data = dev_get_drvdata(dev);
-	u16 mode;
-	u8 bit_mask;
 	bool success;
 
 	if (val < 0 || val > 255 || index >= NCT6687_NUM_REG_FAN)
 		return -EINVAL;
 
 	mutex_lock(&data->update_lock);
-	if (data->removing) {
-		mutex_unlock(&data->update_lock);
-		return -ENODEV;
-	}
-
-	if (!nct6687_save_fan_control(data, index)) {
-		mutex_unlock(&data->update_lock);
-		return -EIO;
-	}
-
-	if (!start_fan_cfg_update(data, index)) {
-		mutex_unlock(&data->update_lock);
-		return -EIO;
-	}
-
-	if (nct6687_uses_asrock_curve()) {
-		/* The curve is only honoured while the EC is in auto mode. */
-		if (!nct6687_asrock_force_ec_auto(data, index)) {
-			finish_fan_cfg_update(data, index);
-			mutex_unlock(&data->update_lock);
-			return -EIO;
-		}
-	} else {
-		mode = nct6687_read(data, NCT6687_REG_FAN_CTRL_MODE(index));
-		bit_mask = BIT(index);
-		mode = (u8)(mode | bit_mask);
-		nct6687_write(data, NCT6687_REG_FAN_CTRL_MODE(index), mode);
-	}
-
-	if (nct6687_uses_curve_write(index)) {
-		success = nct6687_curve_matches(data, NCT6687_REG_PWM_WRITE(index), val);
-		if (!success) {
-			nct6687_write_all_curve(data, NCT6687_REG_PWM_WRITE(index), val);
-			success = nct6687_curve_matches(data, NCT6687_REG_PWM_WRITE(index), val);
-		}
-		if (!success)
-			pr_err("Failed to verify fan %d curve write\n", index);
-	} else {
-		nct6687_write(data, NCT6687_REG_PWM_WRITE(index), val);
-		success = nct6687_read(data, NCT6687_REG_PWM_WRITE(index)) == val;
-		if (!success)
-			pr_err("Failed to verify fan %d PWM write\n", index);
-	}
-
-	if (!finish_fan_cfg_update(data, index))
-		success = false;
-
-	/* Only claim manual control once the requested change actually landed. */
-	if (nct6687_uses_asrock_curve() && success)
-		data->asrock_manual[index] = true;
-
-	data->pwm[index] = nct6687_read(data, NCT6687_REG_PWM(index));
-	data->pwm_enable[index] = nct6687_get_pwm_enable(data, index);
-	if (data->pwm_enable[index] != manual_mode) {
-		pr_err("Failed to verify fan %d manual-control mode\n", index);
-		success = false;
-	}
-
+	success = nct6687_set_pwm(data, index, val);
 	mutex_unlock(&data->update_lock);
 
 	return success ? 0 : -EIO;
@@ -1268,9 +1170,8 @@ static int nct6687_write_pwm(struct device *dev, int index, long val)
 static int nct6687_write_pwm_enable(struct device *dev, int index, long val)
 {
 	struct nct6687_data *data = dev_get_drvdata(dev);
-	u16 mode;
-	u8 bit_mask;
-	bool restore_pwm = false;
+	bool manual_control = val == manual_mode;
+	bool success = true;
 
 	if (index >= NCT6687_NUM_REG_FAN)
 		return -EINVAL;
@@ -1278,221 +1179,60 @@ static int nct6687_write_pwm_enable(struct device *dev, int index, long val)
 		return -EINVAL;
 
 	mutex_lock(&data->update_lock);
-	if (data->removing) {
-		mutex_unlock(&data->update_lock);
-		return -ENODEV;
-	}
 
-	if (val == manual_mode) {
-		if (!nct6687_save_fan_control(data, index)) {
-			mutex_unlock(&data->update_lock);
-			return -EIO;
-		}
-	} else if (data->_restoreDefaultFanControlRequired[index]) {
-		restore_pwm = true;
-		if (!nct6687_restore_fan_pwm(data, index)) {
-			mutex_unlock(&data->update_lock);
-			return -EIO;
-		}
-	}
-
-	if (nct6687_uses_asrock_curve()) {
-		if (val == manual_mode) {
-			/*
-			 * Hold the fan where the EC is currently driving it.
-			 * Without this the EC keeps running the original curve
-			 * until someone writes pwmN, even though the driver
-			 * already reports manual mode.
-			 */
+	if (manual_control) {
+		if (nct6687_uses_asrock_curve() && !data->saved[index].saved) {
+			/* No manual mode of its own: hold the duty the EC drives now. */
 			u8 duty = nct6687_read(data, NCT6687_REG_PWM(index));
 
-			if (!nct6687_asrock_apply_flat_curve(data, index, duty)) {
+			success = nct6687_set_pwm(data, index, duty);
+		} else if (!data->saved[index].saved) {
+			if (!start_fan_cfg_update(data)) {
 				mutex_unlock(&data->update_lock);
 				return -EIO;
 			}
-		} else {
-			/*
-			 * auto_mode or NCT6687_LEGACY_AUTO_MODE: a stale EC
-			 * manual-control bit pins the fan to the inert 0xA28+
-			 * duty, so clear and verify it (inside a configuration
-			 * phase, see nct6687_asrock_force_ec_auto).
-			 */
-			if (!nct6687_asrock_set_ec_auto(data, index)) {
-				mutex_unlock(&data->update_lock);
-				return -EIO;
-			}
+			nct6687_save_fan_control(data, index);
+			success = finish_fan_cfg_update(data);
 		}
-
-		/* Update the emulated state only after the change succeeded. */
-		data->asrock_manual[index] = (val == manual_mode);
 	} else {
-		mode = nct6687_read(data, NCT6687_REG_FAN_CTRL_MODE(index));
-
-		bit_mask = BIT(index);
-		if (val == manual_mode) {
-			mode = (u8)(mode | bit_mask);
-		} else {
-			/* auto_mode or NCT6687_LEGACY_AUTO_MODE — clear the manual-control bit. */
-			mode = (u8)(mode & ~bit_mask);
-		}
-
-		nct6687_write(data, NCT6687_REG_FAN_CTRL_MODE(index), mode);
-		mode = nct6687_read(data, NCT6687_REG_FAN_CTRL_MODE(index));
-		if (!!(mode & bit_mask) != (val == manual_mode)) {
-			pr_err("Failed to verify fan %d control mode\n", index);
-			mutex_unlock(&data->update_lock);
-			return -EIO;
-		}
+		success = nct6687_restore_fan_pwm(data, index);
 	}
 
-	if (val != manual_mode) {
-		/* An explicit auto request ends this driver's manual-control session. */
-		data->_restoreDefaultFanControlRequired[index] = false;
-		if (restore_pwm)
-			pr_debug("Restored fan %d PWM state before enabling automatic control\n",
-				 index);
+	if (success) {
+		bool manual_bit = nct6687_manual_bit(manual_control);
+
+		/* auto_mode or NCT6687_LEGACY_AUTO_MODE clears the manual-control bit. */
+		nct6687_write_manual_bit(data, index, manual_bit);
+		success = nct6687_refresh_fan_state(data, index, manual_bit);
 	}
 
-	/*
-	 * Keep the cached pwm_enable consistent with the register we just wrote
-	 * so the immediate read-back returns the value the user just stored,
-	 * not the previous value cached on the last nct6687_update_device tick.
-	 * Legacy value 99 is normalised to the ABI-conforming auto_mode (2).
-	 */
-	data->pwm_enable[index] = (val == manual_mode) ? manual_mode : auto_mode;
+	/* An explicit auto request ends this driver's manual-control session. */
+	if (success && !manual_control)
+		nct6687_end_fan_control(data, index, false);
 
 	mutex_unlock(&data->update_lock);
 
-	return 0;
-}
-
-static bool nct6687_save_fan_control(struct nct6687_data *data, int index)
-{
-	u16 reg;
-	u16 bit_mask;
-
-	if (data->_restoreDefaultFanControlRequired[index])
-		return true;
-
-	reg = nct6687_read(data, NCT6687_REG_FAN_CTRL_MODE(index));
-	bit_mask = BIT(index);
-
-	if (!start_fan_cfg_update(data, index))
-		return false;
-
-	if (nct6687_uses_curve_write(index)) {
-		nct6687_read_curve(data, NCT6687_REG_PWM_WRITE(index),
-				   data->_initialFanCurve[index]);
-	} else {
-		data->_initialFanPwmCommand[index] =
-			nct6687_read(data, NCT6687_REG_PWM_WRITE(index));
-	}
-
-	if (!finish_fan_cfg_update(data, index))
-		return false;
-
-	data->_initialFanControlMode[index] = (u8)(reg & bit_mask);
-
-	if (nct6687_uses_curve_write(index))
-		pr_debug("Saved fan %d curve: %*ph, mode bit: %u\n", index,
-			 NCT6687_FAN_CURVE_POINTS, data->_initialFanCurve[index],
-			 !!data->_initialFanControlMode[index]);
-	else
-		pr_debug("Saved fan %d PWM target: %u, mode bit: %u\n", index,
-			 data->_initialFanPwmCommand[index],
-			 !!data->_initialFanControlMode[index]);
-
-	data->_restoreDefaultFanControlRequired[index] = true;
-
-	return true;
-}
-
-static bool nct6687_restore_fan_pwm(struct nct6687_data *data, int index)
-{
-	bool success = true;
-
-	if (!data->_restoreDefaultFanControlRequired[index])
-		return true;
-
-	if (!start_fan_cfg_update(data, index))
-		return false;
-
-	if (nct6687_uses_curve_write(index)) {
-		nct6687_write_curve(data, NCT6687_REG_PWM_WRITE(index),
-				    data->_initialFanCurve[index]);
-		success = nct6687_curve_equals(data, NCT6687_REG_PWM_WRITE(index),
-					       data->_initialFanCurve[index]);
-		if (!success)
-			pr_err("Failed to verify fan %d curve restore\n", index);
-	} else {
-		nct6687_write(data, NCT6687_REG_PWM_WRITE(index),
-			      data->_initialFanPwmCommand[index]);
-		success = nct6687_read(data, NCT6687_REG_PWM_WRITE(index)) ==
-			  data->_initialFanPwmCommand[index];
-		if (!success)
-			pr_err("Failed to verify fan %d PWM restore\n", index);
-	}
-
-	if (!finish_fan_cfg_update(data, index))
-		success = false;
-
-	return success;
-}
-
-static bool nct6687_restore_fan_control(struct nct6687_data *data, int index)
-{
-	if (data->_restoreDefaultFanControlRequired[index]) {
-		u8 mode = nct6687_read(data, NCT6687_REG_FAN_CTRL_MODE(index));
-		u8 bit_mask = BIT(index);
-
-		if (!nct6687_restore_fan_pwm(data, index))
-			return false;
-
-		mode = (u8)((mode & ~bit_mask) | data->_initialFanControlMode[index]);
-		nct6687_write(data, NCT6687_REG_FAN_CTRL_MODE(index), mode);
-		mode = nct6687_read(data, NCT6687_REG_FAN_CTRL_MODE(index));
-		if ((mode & bit_mask) != data->_initialFanControlMode[index]) {
-			pr_err("Failed to verify fan %d control-mode restore\n", index);
-			return false;
-		}
-		data->_restoreDefaultFanControlRequired[index] = false;
-		data->asrock_manual[index] = false;
-
-		pr_debug("%s[%d], addr=%04X, ctrl=%04X, _initialFanPwmCommand=%d\n",
-			 __func__, index, NCT6687_REG_FAN_PWM_COMMAND(index),
-			 NCT6687_REG_PWM_WRITE(index),
-			 data->_initialFanPwmCommand[index]);
-	}
-
-	return true;
+	return success ? 0 : -EIO;
 }
 
 static void nct6687_fan_watchdog_work(struct work_struct *work)
 {
 	struct nct6687_data *data = container_of(to_delayed_work(work),
 						 struct nct6687_data, fan_watchdog_work);
-	unsigned long delay;
 	int failures = 0;
 	int restored = 0;
 	int i;
 
 	mutex_lock(&data->update_lock);
 
-	if (!data->fan_watchdog_timeout) {
+	/* A renewal while this work waited for the lock queued it again at the new deadline. */
+	if (!data->fan_watchdog_timeout || time_before(jiffies, data->fan_watchdog_deadline)) {
 		mutex_unlock(&data->update_lock);
 		return;
 	}
 
-	if (time_before(jiffies, data->fan_watchdog_deadline)) {
-		delay = data->fan_watchdog_deadline - jiffies;
-		mutex_unlock(&data->update_lock);
-		mod_delayed_work(system_long_wq, &data->fan_watchdog_work, delay);
-		return;
-	}
-
-	data->fan_watchdog_timeout = 0;
 	for (i = 0; i < NCT6687_NUM_REG_FAN; i++) {
-		if (!data->_restoreDefaultFanControlRequired[i])
+		if (!data->saved[i].saved)
 			continue;
 		if (nct6687_restore_fan_control(data, i))
 			restored++;
@@ -1500,15 +1240,22 @@ static void nct6687_fan_watchdog_work(struct work_struct *work)
 			failures++;
 	}
 
+	/* The expired lease stays armed, and retried each second, until every channel is back. */
+	if (failures)
+		mod_delayed_work(system_long_wq, &data->fan_watchdog_work, HZ);
+	else
+		data->fan_watchdog_timeout = 0;
+
 	mutex_unlock(&data->update_lock);
 
-	if (failures)
-		dev_err(data->dev,
-			"fan-control watchdog expired; restored %d channels, failed to restore %d\n",
-			restored, failures);
-	else
+	if (failures) {
+		dev_err_ratelimited(data->dev,
+				    "fan-control watchdog expired; restored %d channels, failed to restore %d, retrying\n",
+				    restored, failures);
+	} else {
 		dev_warn(data->dev,
 			 "fan-control watchdog expired; restored %d channels\n", restored);
+	}
 }
 
 static ssize_t fan_control_watchdog_show(struct device *dev,
@@ -1538,25 +1285,18 @@ static ssize_t fan_control_watchdog_store(struct device *dev,
 	if (timeout > NCT6687_FAN_WATCHDOG_MAX_SECONDS)
 		return -ERANGE;
 
-	mutex_lock(&data->fan_watchdog_lock);
 	mutex_lock(&data->update_lock);
-	if (data->removing) {
-		mutex_unlock(&data->update_lock);
-		mutex_unlock(&data->fan_watchdog_lock);
-		return -ENODEV;
-	}
 	data->fan_watchdog_timeout = timeout;
-	if (timeout)
-		data->fan_watchdog_deadline = jiffies +
-			msecs_to_jiffies(timeout * MSEC_PER_SEC);
-	mutex_unlock(&data->update_lock);
+	if (timeout) {
+		unsigned long delay = msecs_to_jiffies(timeout * MSEC_PER_SEC);
 
-	if (timeout)
-		mod_delayed_work(system_long_wq, &data->fan_watchdog_work,
-				 msecs_to_jiffies(timeout * MSEC_PER_SEC));
-	else
-		cancel_delayed_work_sync(&data->fan_watchdog_work);
-	mutex_unlock(&data->fan_watchdog_lock);
+		/* Queued after the deadline is set, so the work never runs before it. */
+		data->fan_watchdog_deadline = jiffies + delay;
+		mod_delayed_work(system_long_wq, &data->fan_watchdog_work, delay);
+	} else {
+		cancel_delayed_work(&data->fan_watchdog_work);
+	}
+	mutex_unlock(&data->update_lock);
 
 	return count;
 }
@@ -1568,21 +1308,16 @@ static struct attribute *nct6687_fan_watchdog_attrs[] = {
 	NULL,
 };
 
-static const struct attribute_group nct6687_fan_watchdog_group = {
-	.attrs = nct6687_fan_watchdog_attrs,
-};
+ATTRIBUTE_GROUPS(nct6687_fan_watchdog);
 
 static umode_t nct6687_is_visible(const void *drvdata,
 				  enum hwmon_sensor_types type, u32 attr, int channel)
 {
 	switch (type) {
 	case hwmon_in:
-		if (!manual && nct6687_board &&
-		    (nct6687_board->hidden_voltage_mask & BIT(channel)))
-			return 0;
-		return 0444;
+		return (nct6687_layout.hidden_voltage_mask & BIT(channel)) ? 0 : 0444;
 	case hwmon_fan:
-		if (channel >= nct6687_fan_channels || !NCT6687_FAN_ENABLED(channel))
+		if (channel >= nct6687_layout.fan_channels || !NCT6687_FAN_ENABLED(channel))
 			return 0;
 		return 0444;
 	case hwmon_temp:
@@ -1649,13 +1384,12 @@ static int nct6687_read_string(struct device *dev, enum hwmon_sensor_types type,
 	case hwmon_in:
 		if (attr != hwmon_in_label)
 			return -EOPNOTSUPP;
-		*str = manual ? nct6687_manual_voltage_labels[channel] :
-			nct6687_voltage_config_active[channel].label;
+		*str = nct6687_layout.voltage[channel]->label;
 		return 0;
 	case hwmon_fan:
 		if (attr != hwmon_fan_label)
 			return -EOPNOTSUPP;
-		*str = nct6687_fan_config_active[channel].label;
+		*str = nct6687_layout.fans[channel].label;
 		return 0;
 	case hwmon_temp:
 		if (attr != hwmon_temp_label)
@@ -1744,125 +1478,18 @@ static inline void nct6687_init_device(struct nct6687_data *data)
 	nct6687_write(data, 0x1BF, 0x65);
 }
 
-/*
- * There are a total of 8 fan inputs.
- */
-static void nct6687_setup_fans(struct nct6687_data *data)
-{
-	int i;
-
-	/*
-	 * Tachometer-only channels (index >= NCT6687_NUM_REG_FAN) have no PWM
-	 * control path, so they are seeded separately below and skipped here.
-	 */
-	for (i = NCT6687_NUM_REG_FAN; i < nct6687_fan_channels; i++) {
-		u16 rpm;
-
-		if (!NCT6687_FAN_ENABLED(i))
-			continue;
-
-		rpm = nct6687_read16(data, NCT6687_REG_FAN_RPM(i));
-
-		data->rpm[i] = rpm;
-	}
-
-	for (i = 0; i < NCT6687_NUM_REG_FAN; i++) {
-		u16 reg;
-		u16 bit_mask;
-		u16 rpm;
-
-		if (!NCT6687_FAN_ENABLED(i))
-			continue;
-
-		reg = nct6687_read(data, NCT6687_REG_FAN_CTRL_MODE(i));
-		bit_mask = BIT(i);
-		rpm = nct6687_read16(data, NCT6687_REG_FAN_RPM(i));
-
-		data->rpm[i] = rpm;
-		data->_initialFanControlMode[i] = (u8)(reg & bit_mask);
-		data->_restoreDefaultFanControlRequired[i] = false;
-
-		pr_debug("%s[%d], %s - addr=%04X, ctrl=%04X, rpm=%d, _initialFanControlMode=%d\n",
-			 __func__, i, nct6687_fan_config_active[i].label,
-			 NCT6687_REG_FAN_CTRL_MODE(i), reg, rpm,
-			 data->_initialFanControlMode[i]);
-	}
-}
-
-static void nct6687_setup_voltages(struct nct6687_data *data)
-{
-	int index;
-
-	/* Measured voltages and limits */
-	for (index = 0; index < NCT6687_NUM_REG_VOLTAGE; index++) {
-		s16 reg = manual ? index : nct6687_voltage_config_active[index].reg;
-		s16 high = nct6687_read(data, NCT6687_REG_VOLTAGE(reg)) * 16;
-		s16 low = ((u16)nct6687_read(data, NCT6687_REG_VOLTAGE(reg) + 1)) >> 4;
-		s16 value = low + high;
-		s32 voltage = manual ? value :
-			value * nct6687_voltage_config_active[index].multiplier;
-
-		data->voltage[index] = voltage;
-
-		pr_debug("%s[%d], %s, addr=0x%04x, value=%d, voltage=%d\n",
-			 __func__, index, nct6687_voltage_label(index),
-			 NCT6687_REG_VOLTAGE(reg), value, voltage);
-	}
-}
-
-static void nct6687_setup_temperatures(struct nct6687_data *data)
-{
-	int i;
-
-	for (i = 0; i < NCT6687_NUM_REG_TEMP; i++) {
-		s32 value;
-		s32 half;
-		s32 temperature;
-
-		if (!NCT6687_TEMP_ENABLED(i))
-			continue;
-
-		value = (s8)nct6687_read(data, NCT6687_REG_TEMP(i));
-		half = (nct6687_read(data, NCT6687_REG_TEMP(i) + 1) >> 7) & 0x1;
-		temperature = (value * 1000) + (500 * half);
-
-		data->temperature[i] = temperature;
-
-		pr_debug("%s[%d]], addr=%04X, value=%d, half=%d, temperature=%d\n",
-			 __func__, i, NCT6687_REG_TEMP(i), value, half,
-			 temperature);
-	}
-}
-
-static void nct6687_setup_pwm(struct nct6687_data *data)
-{
-	int i;
-
-	for (i = 0; i < NCT6687_NUM_REG_PWM; i++) {
-		if (!NCT6687_FAN_ENABLED(i))
-			continue;
-
-		data->pwm[i] = nct6687_read(data, NCT6687_REG_PWM(i));
-		data->pwm_enable[i] = nct6687_get_pwm_enable(data, i);
-
-		pr_debug("%s[%d], pwm=%d, pwm_enable=%d\n", __func__, i,
-			 data->pwm[i], data->pwm_enable[i]);
-	}
-}
-
 static void nct6687_restore_firmware_state(void *arg)
 {
 	struct device *dev = arg;
 	struct nct6687_data *data = dev_get_drvdata(dev);
 	int i;
 
-	mutex_lock(&data->fan_watchdog_lock);
-	mutex_lock(&data->update_lock);
-	data->removing = true;
-	data->fan_watchdog_timeout = 0;
-	mutex_unlock(&data->update_lock);
+	/*
+	 * The hwmon device, registered after this action, is removed first and
+	 * waits for its running sysfs writes, so nothing can queue the watchdog
+	 * again; the _sync cancel also stops a retry that queues itself.
+	 */
 	cancel_delayed_work_sync(&data->fan_watchdog_work);
-	mutex_unlock(&data->fan_watchdog_lock);
 
 	mutex_lock(&data->update_lock);
 
@@ -1893,35 +1520,10 @@ static int nct6687_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	data->kind = sio_data->kind;
-	data->sioreg = sio_data->sioreg;
 	data->addr = res->start;
 	data->dev = dev;
 
-	if (data->kind == nct6687 && nct6687_board) {
-		dev_info(dev, "Detected MSI board; using alternative fan configuration (msi_alt1)\n");
-		dev_info(dev, "MSI fan brute force mode: %s\n",
-				 msi_fan_brute_force ? "enabled" : "disabled");
-	}
-
-	/*
-	 * Always announce the active fan config so module parameter mismatches
-	 * (e.g. a stale fan_config=msi_alt1 in /etc/modprobe.d/ on a board
-	 * that needs the default mapping) are obvious from dmesg.
-	 */
-	dev_info(dev, "active fan config=%s, SYS_FAN reg_rpm=0x%04X/0x%04X/0x%04X\n",
-		 nct6687_fan_config_type == FAN_CONFIG_MSI_ALT1 ? "msi_alt1" :
-		 nct6687_fan_config_type == FAN_CONFIG_ASROCK ? "asrock" : "default",
-		 nct6687_fan_config_active[2].reg_rpm,
-		 nct6687_fan_config_active[3].reg_rpm,
-		 nct6687_fan_config_active[4].reg_rpm);
-
-	dev_info(dev, "enabled channels: fan/pwm mask=0x%02x, temp mask=0x%02x\n", fan_mask, temp_mask);
-
-	pr_debug("%s addr=0x%04X, sioreg=0x%04X\n", __func__, data->addr,
-		 data->sioreg);
-
 	mutex_init(&data->update_lock);
-	mutex_init(&data->fan_watchdog_lock);
 	INIT_DELAYED_WORK(&data->fan_watchdog_work, nct6687_fan_watchdog_work);
 	platform_set_drvdata(pdev, data);
 
@@ -1931,13 +1533,6 @@ static int nct6687_probe(struct platform_device *pdev)
 		return err;
 
 	nct6687_init_device(data);
-	nct6687_setup_fans(data);
-	nct6687_setup_pwm(data);
-	nct6687_setup_temperatures(data);
-	nct6687_setup_voltages(data);
-
-	if (nct6687_fan_config_type == FAN_CONFIG_MSI_ALT1 && msi_fan_brute_force)
-		data->extra_groups[0] = &nct6687_fan_watchdog_group;
 
 	scnprintf(build, sizeof(build), "%02d/%02d/%02d", nct6687_read(data, NCT6687_REG_BUILD_MONTH), nct6687_read(data, NCT6687_REG_BUILD_DAY), nct6687_read(data, NCT6687_REG_BUILD_YEAR));
 
@@ -1945,7 +1540,7 @@ static int nct6687_probe(struct platform_device *pdev)
 
 	hwmon_dev = devm_hwmon_device_register_with_info(
 		dev, nct6687_device_names[data->kind], data,
-		&nct6687_chip_info, data->extra_groups);
+		&nct6687_chip_info, nct6687_fan_watchdog_groups);
 	if (IS_ERR(hwmon_dev))
 		return PTR_ERR(hwmon_dev);
 
@@ -1956,11 +1551,11 @@ static int nct6687_suspend(struct device *dev)
 {
 	struct nct6687_data *data = dev_get_drvdata(dev);
 
-	/* Do not let the watchdog access the EC while the device is suspended. */
-	mutex_lock(&data->fan_watchdog_lock);
+	/*
+	 * Do not let the watchdog access the EC while the device is suspended.
+	 * User space is frozen, so no sysfs write can queue it again before resume.
+	 */
 	cancel_delayed_work_sync(&data->fan_watchdog_work);
-	mutex_unlock(&data->fan_watchdog_lock);
-	data = nct6687_update_device(dev);
 
 	mutex_lock(&data->update_lock);
 	data->hwm_cfg = nct6687_read(data, NCT6687_HWM_CFG);
@@ -1972,28 +1567,38 @@ static int nct6687_suspend(struct device *dev)
 static int nct6687_resume(struct device *dev)
 {
 	struct nct6687_data *data = dev_get_drvdata(dev);
-	unsigned long watchdog_delay = 0;
+	int i;
 
-	mutex_lock(&data->fan_watchdog_lock);
 	mutex_lock(&data->update_lock);
 
 	nct6687_write(data, NCT6687_HWM_CFG, data->hwm_cfg);
 
+	/*
+	 * pwm_enable of an ASRock channel this driver holds does not come from
+	 * the EC, so flatten its curve again in case the firmware reloaded its
+	 * own curve or set the manual-control bit while asleep.  Unchanged
+	 * points are not rewritten.  Elsewhere pwm_enable reads the EC's
+	 * manual-control bit and so already shows what the firmware left.
+	 */
+	for (i = 0; i < NCT6687_NUM_REG_FAN; i++) {
+		if (!nct6687_uses_asrock_curve() || !data->saved[i].saved)
+			continue;
+		if (!nct6687_set_pwm(data, i, data->manual_pwm[i]))
+			dev_err(dev, "Failed to restore fan %d manual control after resume\n", i);
+	}
+
 	/* Force re-reading all values */
 	data->valid = false;
 	/* jiffies stops in system sleep, preserving the remaining lease. */
-	if (!data->removing && data->fan_watchdog_timeout) {
-		if (time_before(jiffies, data->fan_watchdog_deadline))
-			watchdog_delay = data->fan_watchdog_deadline - jiffies;
-		else
-			watchdog_delay = 1;
-	}
-	mutex_unlock(&data->update_lock);
+	if (data->fan_watchdog_timeout) {
+		unsigned long now = jiffies;
 
-	if (watchdog_delay)
 		mod_delayed_work(system_long_wq, &data->fan_watchdog_work,
-				 watchdog_delay);
-	mutex_unlock(&data->fan_watchdog_lock);
+				 time_before(now, data->fan_watchdog_deadline) ?
+				 data->fan_watchdog_deadline - now : 0);
+	}
+
+	mutex_unlock(&data->update_lock);
 
 	return 0;
 }
@@ -2083,7 +1688,8 @@ static int __init nct6687_find(int sioaddr, struct nct6687_sio_data *sio_data)
 	/* We have a known chip, find the HWM I/O address */
 	superio_select(sioaddr, NCT6687_LD_HWM);
 	address = (superio_inb(sioaddr, SIO_REG_ADDR) << 8) | superio_inb(sioaddr, SIO_REG_ADDR + 1);
-	ssleep(1);
+	/* LibreHardwareMonitor's LpcIO reads the address twice, 1 ms apart (Thread.Sleep(1)). */
+	usleep_range(1000, 2000);
 	verify = (superio_inb(sioaddr, SIO_REG_ADDR) << 8) | superio_inb(sioaddr, SIO_REG_ADDR + 1);
 
 	if (address == 0 || address != verify) {
@@ -2108,7 +1714,6 @@ static int __init nct6687_find(int sioaddr, struct nct6687_sio_data *sio_data)
 
 	superio_exit(sioaddr);
 	pr_info("Found %s or compatible chip at 0x%04x:0x%04x\n", nct6687_chip_names[sio_data->kind], sioaddr, address);
-	sio_data->sioreg = sioaddr;
 
 	return address;
 
@@ -2134,12 +1739,7 @@ static int __init sensors_nct6687_init(void)
 	int address;
 	int i, err;
 
-	/*
-	 * Only validate a mask the user actually passed; the sentinel is
-	 * resolved later, once the board (and channel count) is known.
-	 */
-	if (fan_mask != NCT6687_FAN_MASK_UNSET &&
-	    (fan_mask & ~NCT6687_FAN_MASK_ALL)) {
+	if (fan_mask & ~NCT6687_FAN_MASK_ALL) {
 		pr_warn("fan_mask=0x%x has bits above fan%d, ignoring them\n", fan_mask, NCT6687_NUM_REG_FAN_MAX);
 		fan_mask &= NCT6687_FAN_MASK_ALL;
 	}
@@ -2149,34 +1749,14 @@ static int __init sensors_nct6687_init(void)
 		temp_mask &= NCT6687_TEMP_MASK_ALL;
 	}
 
-	nct6687_board = nct6687_match_board();
-	nct6687_select_voltage_config();
-
-	if (nct6687_fan_config_type == FAN_CONFIG_DEFAULT && nct6687_board) {
-		pr_info("Detected MSI board requiring msi_alt1 fan configuration\n");
-		nct6687_fan_config_type = FAN_CONFIG_MSI_ALT1;
-		nct6687_fan_config_active = nct6687_fan_config_msi_alt;
-		nct6687_fan_channels = nct6687_msi_alt_channels();
-	} else if (nct6687_fan_config_type == FAN_CONFIG_DEFAULT &&
-		   nct6687_match_asrock_board()) {
-		pr_info("Detected ASRock board requiring curve-based fan control\n");
-		nct6687_fan_config_type = FAN_CONFIG_ASROCK;
-		nct6687_fan_config_active = nct6687_fan_config_asrock;
-	}
-
-	/*
-	 * Board is known now: resolve the sentinel for every path that did not
-	 * already set an effective mask (default mapping, non-dual-pump boards).
-	 */
-	if (fan_mask == NCT6687_FAN_MASK_UNSET)
-		fan_mask = NCT6687_FAN_MASK_DEFAULT;
+	nct6687_resolve_layout();
 
 	err = platform_driver_register(&nct6687_driver);
 	if (err)
 		return err;
 
 	/*
-	 * initialize sio_data->kind and sio_data->sioreg.
+	 * initialize sio_data->kind.
 	 *
 	 * when Super-I/O functions move to a separate file, the Super-I/O
 	 * driver will probe 0x2e and 0x4e and auto-detect the presence of a
