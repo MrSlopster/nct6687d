@@ -1156,10 +1156,15 @@ static bool nct6687_set_pwm(struct nct6687_data *data, int index, u8 val)
 	if (!nct6687_refresh_fan_state(data, index, nct6687_manual_bit(true)))
 		success = false;
 
-	if (success && nct6687_uses_asrock_curve()) {
-		data->manual_pwm[index] = val;
-		data->manual_active[index] = true;
-		data->pwm_enable[index] = manual_mode;
+	if (nct6687_uses_asrock_curve()) {
+		if (success) {
+			data->manual_pwm[index] = val;
+			data->manual_active[index] = true;
+			data->pwm_enable[index] = manual_mode;
+		} else if (!data->manual_active[index]) {
+			/* Undo any partial write; saved[] stays set if rollback also fails. */
+			nct6687_restore_fan_control(data, index);
+		}
 	}
 
 	return success;
