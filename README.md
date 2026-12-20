@@ -542,6 +542,7 @@ ASRock boards. Verify it in `dmesg` after loading the module:
 nct6687: active fan config=asrock (listed ASRock board), 8 fan channels, MSI fan brute force disabled, fan mask=0x1ff, temp mask=0x7f, board "B850I Lightning WiFi"
 ```
 
-On an ASRock NCT6686D board that is not listed, try `options nct6687 fan_config=asrock` in
-`/etc/modprobe.d/` and report the result, including the DMI board name from
-`cat /sys/class/dmi/id/board_name`, so the board can be added to the list.
+On an ASRock NCT6686D board that is not listed, add `options nct6687 fan_config=asrock`
+to a `.conf` file in `/etc/modprobe.d/` and reload the module (or reboot), then report the
+result, including the DMI board name from `cat /sys/class/dmi/id/board_name`, so the board
+can be added to the list.

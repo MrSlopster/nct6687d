@@ -695,7 +695,13 @@ struct nct6687_data {
 
 	/* Remember extra register values over suspend/resume */
 	u8 hwm_cfg;
-	/* The duty last written to each pwmN, which an ASRock channel holds as a flat curve. */
+	/*
+	 * Emulated manual state for curve-driven ASRock channels: true once a
+	 * flat curve has been written and verified, cleared when the channel is
+	 * restored.  Kept separate from saved[].saved, which is recorded before
+	 * the first write so a partial failure can still be undone.
+	 */
+	bool manual_active[NCT6687_NUM_REG_PWM];
 	u8 manual_pwm[NCT6687_NUM_REG_PWM];
 };
 
@@ -872,7 +878,8 @@ static void nct6687_update_voltage(struct nct6687_data *data)
 static enum pwm_enable nct6687_pwm_enable_of(const struct nct6687_data *data, u8 ctrl_mode,
 					     int index)
 {
-	if ((ctrl_mode & BIT(index)) || (nct6687_uses_asrock_curve() && data->saved[index].saved))
+	if ((ctrl_mode & BIT(index)) ||
+	    (nct6687_uses_asrock_curve() && data->manual_active[index]))
 		return manual_mode;
 
 	return auto_mode;
@@ -1066,6 +1073,7 @@ static bool nct6687_refresh_fan_state(struct nct6687_data *data, int index, bool
 static void nct6687_end_fan_control(struct nct6687_data *data, int index, bool manual_bit)
 {
 	data->saved[index].saved = false;
+	data->manual_active[index] = false;
 	data->pwm_enable[index] = manual_bit ? manual_mode : auto_mode;
 }
 
@@ -1141,13 +1149,18 @@ static bool nct6687_set_pwm(struct nct6687_data *data, int index, u8 val)
 	nct6687_write_manual_bit(data, index, nct6687_manual_bit(true));
 	memset(target, val, sizeof(target));
 	success = nct6687_write_target(data, index, target);
-	data->manual_pwm[index] = val;
 
 	if (!finish_fan_cfg_update(data))
 		success = false;
 
 	if (!nct6687_refresh_fan_state(data, index, nct6687_manual_bit(true)))
 		success = false;
+
+	if (success && nct6687_uses_asrock_curve()) {
+		data->manual_pwm[index] = val;
+		data->manual_active[index] = true;
+		data->pwm_enable[index] = manual_mode;
+	}
 
 	return success;
 }
@@ -1181,11 +1194,13 @@ static int nct6687_write_pwm_enable(struct device *dev, int index, long val)
 	mutex_lock(&data->update_lock);
 
 	if (manual_control) {
-		if (nct6687_uses_asrock_curve() && !data->saved[index].saved) {
-			/* No manual mode of its own: hold the duty the EC drives now. */
-			u8 duty = nct6687_read(data, NCT6687_REG_PWM(index));
+		if (nct6687_uses_asrock_curve()) {
+			if (!data->manual_active[index]) {
+				/* No manual mode of its own: hold the duty the EC drives now. */
+				u8 duty = nct6687_read(data, NCT6687_REG_PWM(index));
 
-			success = nct6687_set_pwm(data, index, duty);
+				success = nct6687_set_pwm(data, index, duty);
+			}
 		} else if (!data->saved[index].saved) {
 			if (!start_fan_cfg_update(data)) {
 				mutex_unlock(&data->update_lock);
@@ -1581,7 +1596,7 @@ static int nct6687_resume(struct device *dev)
 	 * manual-control bit and so already shows what the firmware left.
 	 */
 	for (i = 0; i < NCT6687_NUM_REG_FAN; i++) {
-		if (!nct6687_uses_asrock_curve() || !data->saved[i].saved)
+		if (!nct6687_uses_asrock_curve() || !data->manual_active[i])
 			continue;
 		if (!nct6687_set_pwm(data, i, data->manual_pwm[i]))
 			dev_err(dev, "Failed to restore fan %d manual control after resume\n", i);
