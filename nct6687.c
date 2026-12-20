@@ -1195,12 +1195,16 @@ static int nct6687_write_pwm_enable(struct device *dev, int index, long val)
 
 	if (manual_control) {
 		if (nct6687_uses_asrock_curve()) {
-			if (!data->manual_active[index]) {
-				/* No manual mode of its own: hold the duty the EC drives now. */
-				u8 duty = nct6687_read(data, NCT6687_REG_PWM(index));
+			/*
+			 * No manual mode of its own: flatten the curve at the
+			 * held duty (repairing it after a failed write or
+			 * resume), or at the duty the EC drives now.
+			 */
+			u8 duty = data->manual_active[index] ?
+				  data->manual_pwm[index] :
+				  nct6687_read(data, NCT6687_REG_PWM(index));
 
-				success = nct6687_set_pwm(data, index, duty);
-			}
+			success = nct6687_set_pwm(data, index, duty);
 		} else if (!data->saved[index].saved) {
 			if (!start_fan_cfg_update(data)) {
 				mutex_unlock(&data->update_lock);
@@ -1213,7 +1217,7 @@ static int nct6687_write_pwm_enable(struct device *dev, int index, long val)
 		success = nct6687_restore_fan_pwm(data, index);
 	}
 
-	if (success) {
+	if (success && (!manual_control || !nct6687_uses_asrock_curve())) {
 		bool manual_bit = nct6687_manual_bit(manual_control);
 
 		/* auto_mode or NCT6687_LEGACY_AUTO_MODE clears the manual-control bit. */
